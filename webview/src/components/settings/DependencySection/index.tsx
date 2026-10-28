@@ -29,6 +29,7 @@ const DependencySection = ({ addToast, isActive }: DependencySectionProps) => {
     handleUninstall,
     handleUpdate,
     handleRetryStatus,
+    handleRetryVersions,
   } = useDependencySection({ addToast, isActive });
 
   // Only allow one operation at a time (install, uninstall, or update)
@@ -77,9 +78,25 @@ const DependencySection = ({ addToast, isActive }: DependencySectionProps) => {
               onInstall={() => handleInstall(sdk.id)}
               onUpdate={() => handleUpdate(sdk.id)}
               onUninstall={() => handleUninstall(sdk.id)}
+              onRetryVersions={() => handleRetryVersions(sdk.id)}
             />
           ))
         )}
+      </div>
+
+      {/* Codex was migrated from SDK install to the locally installed Codex CLI
+          (detected under Providers → CLI), so no Codex card is listed above.
+          Keep a permanent notice so the missing entry does not look like a bug. */}
+      <div className={styles.sdkMigrationNote}>
+        <span className="codicon codicon-arrow-right" />
+        <div className={styles.migrationBody}>
+          <span className={styles.migrationTitle}>
+            {t('settings.dependency.codexMigratedTitle')}
+          </span>
+          <span className={styles.migrationDesc}>
+            {t('settings.dependency.codexMigratedDesc')}
+          </span>
+        </div>
       </div>
 
       {/* Install Logs */}
