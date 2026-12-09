@@ -1,19 +1,46 @@
 import React, { memo } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useSessionSupplier } from '../../contexts/SessionSupplierContext';
 import { useClaudePlanUsage } from '../../hooks/useClaudePlanUsage';
+import { useCodexPlanUsageIndicator } from '../../hooks/useCodexPlanUsage';
+import { useGeminiPlanUsageIndicator } from '../../hooks/useGeminiPlanUsage';
+import { useGrokPlanUsage } from '../../hooks/useGrokPlanUsage';
+import { useOmpPlanUsage } from '../../hooks/useOmpPlanUsage';
+import { SPECIAL_PROVIDER_IDS } from '../../types/provider';
 import { PlanUsageIndicator } from './PlanUsageIndicator';
 
 interface ContextToolsRightProps {
   currentProvider: string;
+  /** Selected model id (OMP plan usage follows it; the gemini slug picks the quota billing family). */
+  selectedModel?: string;
   hasMessages: boolean;
   onRewind?: () => void;
   statusPanelExpanded: boolean;
   onToggleStatusPanel?: () => void;
 }
 
+const CodexPlanUsage = memo(function CodexPlanUsage() {
+  const { snapshot, status } = useCodexPlanUsageIndicator();
+  if (status === 'idle') return null;
+  return <PlanUsageIndicator snapshot={snapshot} status={status} windowStorageKey="ccgui.planUsage.codex.windowId" />;
+});
+
+function SessionCodexPlanUsage() {
+  const session = useSessionSupplier();
+  // The running turn keeps its supplier until it finishes, even if the next turn is rebound.
+  const runtimeSupplierId = session?.busy ? session.activeSupplierId : session?.supplierId;
+  if (session?.provider !== 'codex' || !session.bindingToken || runtimeSupplierId !== SPECIAL_PROVIDER_IDS.CODEX_CLI_LOGIN
+    || !session.suppliers.some((supplier) => supplier.id === runtimeSupplierId && supplier.available)) {
+    return null;
+  }
+  // A new binding must forget the previous reading instead of flashing it at the poll.
+  return <CodexPlanUsage key={session.bindingToken} />;
+}
+
 /** Right side tools: plan usage, StatusPanel toggle and Rewind button. */
 export const ContextToolsRight: React.FC<ContextToolsRightProps> = memo(({
   currentProvider,
+  selectedModel,
   hasMessages,
   onRewind,
   statusPanelExpanded,
@@ -21,7 +48,13 @@ export const ContextToolsRight: React.FC<ContextToolsRightProps> = memo(({
 }) => {
   const { t } = useTranslation();
   const isClaude = currentProvider === 'claude';
+  const isGemini = currentProvider === 'gemini';
+  const isGrok = currentProvider === 'grok';
+  const isOmp = currentProvider === 'omp';
   const claudePlanUsage = useClaudePlanUsage(currentProvider);
+  const geminiPlanUsage = useGeminiPlanUsageIndicator(currentProvider, selectedModel);
+  const grokPlanUsage = useGrokPlanUsage(currentProvider);
+  const ompPlanUsage = useOmpPlanUsage(currentProvider, selectedModel ?? '');
 
   return (
     <div className="context-tools-right">
@@ -29,6 +62,26 @@ export const ContextToolsRight: React.FC<ContextToolsRightProps> = memo(({
         <PlanUsageIndicator
           snapshot={claudePlanUsage.snapshot}
           status={claudePlanUsage.status}
+        />
+      )}
+      {currentProvider === 'codex' && <SessionCodexPlanUsage />}
+      {isGemini && (
+        <PlanUsageIndicator
+          snapshot={geminiPlanUsage.snapshot}
+          status={geminiPlanUsage.status}
+          windowStorageKey="ccgui.planUsage.gemini.windowId"
+        />
+      )}
+      {isGrok && (
+        <PlanUsageIndicator
+          snapshot={grokPlanUsage.snapshot}
+          status={grokPlanUsage.status}
+        />
+      )}
+      {isOmp && (
+        <PlanUsageIndicator
+          snapshot={ompPlanUsage.snapshot}
+          status={ompPlanUsage.status}
         />
       )}
 

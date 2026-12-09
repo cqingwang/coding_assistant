@@ -1,6 +1,11 @@
-import { useTranslation } from 'react-i18next';
 import type { ProviderInfo } from '../types';
 import { ProviderModelIcon } from '../../shared/ProviderModelIcon';
+
+export type QuotaProvider = 'codex' | 'gemini';
+
+export function hasProviderQuota(id: string): id is QuotaProvider {
+  return id === 'codex' || id === 'gemini';
+}
 
 function getProviderOptionStyle(enabled: boolean): React.CSSProperties {
   return {
@@ -15,6 +20,7 @@ interface ProviderOptionRowProps {
   label: string;
   onSelect: (providerId: string) => void;
   onActivate: (providerId: string) => void;
+  onQuotaHover: (providerId: QuotaProvider | null) => void;
   quotaId?: string;
 }
 
@@ -27,18 +33,23 @@ export const ProviderOptionRow = ({
   label,
   onSelect,
   onActivate,
+  onQuotaHover,
   quotaId,
 }: ProviderOptionRowProps) => {
-  const { t } = useTranslation();
-
+  const quotaProvider = hasProviderQuota(provider.id) ? provider.id : null;
   return (
     <div
       className={`selector-option ${isSelected ? 'selected' : ''} ${!provider.enabled ? 'disabled' : ''}`}
       role="menuitemradio"
+      aria-label={label}
       aria-checked={isSelected}
       aria-disabled={!provider.enabled || undefined}
-      aria-describedby={provider.id === 'codex' ? quotaId : undefined}
+      aria-describedby={quotaId}
       tabIndex={-1}
+      onMouseDown={quotaProvider ? (event) => {
+        // Selection restores the trigger's focus. Pointer focus here would query quota before the click.
+        if (event.button === 0) event.preventDefault();
+      } : undefined}
       onClick={() => onSelect(provider.id)}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -50,10 +61,8 @@ export const ProviderOptionRow = ({
       style={getProviderOptionStyle(!!provider.enabled)}
       data-provider-id={provider.id}
       onFocus={() => onActivate(provider.id)}
-      onMouseEnter={() => {
-        // Reaching quota above or below the menu can require crossing other rows.
-        if (provider.id === 'codex') onActivate(provider.id);
-      }}
+      onMouseEnter={quotaProvider ? () => onQuotaHover(quotaProvider) : undefined}
+      onMouseLeave={quotaProvider ? () => onQuotaHover(null) : undefined}
     >
       <ProviderModelIcon providerId={provider.id} size={16} colored />
       <span>{label}</span>
@@ -61,12 +70,7 @@ export const ProviderOptionRow = ({
         {isSelected && (
           <span className="provider-active-dot" aria-hidden="true" />
         )}
-        {provider.beta && (
-          <span className="provider-beta-badge">
-            {t('providers.beta.badge', { defaultValue: 'Beta' })}
-          </span>
-        )}
-        {provider.id === 'codex' && (
+        {quotaProvider && (
           <span
             className="codicon codicon-chevron-right"
             style={{ fontSize: '10px' }}

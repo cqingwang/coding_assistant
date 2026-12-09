@@ -21,6 +21,7 @@ export function normalizeQuestion(raw: any): Question | null {
   // explicitly mark optional properties with `required: false`.
   const required = typeof raw.required === 'boolean' ? raw.required : true;
   const isSecret = raw.isSecret === true || raw.secret === true;
+  const choiceOnly = raw.choiceOnly === true;
   const detail = typeof raw.detail === 'string' ? raw.detail : '';
   const intent = normalizeIntent(raw.intent);
   const rawOptions = Array.isArray(raw.options) ? raw.options : (Array.isArray(raw.choices) ? raw.choices : []);
@@ -30,8 +31,11 @@ export function normalizeQuestion(raw: any): Question | null {
     const label = typeof opt.label === 'string' ? opt.label : (typeof opt.value === 'string' ? opt.value : '');
     const description = typeof opt.description === 'string' ? opt.description : '';
     if (!label) return [];
-    return [{ label, description }];
+    return [{ label, description, ...(opt.selected === true ? { selected: true } : {}) }];
   });
+  // A prefilled answer belongs to the text box, which is the whole answer only when there are no options.
+  const defaultText = options.length === 0 && typeof raw.defaultText === 'string' ? raw.defaultText : '';
+  const placeholder = typeof raw.placeholder === 'string' ? raw.placeholder : '';
   if (!questionText) return null;
   // `detail` (DSH's plan under review) and `intent` are part of the question,
   // not decoration: dropping them made a plan-review unanswerable in cc-gui.
@@ -43,6 +47,9 @@ export function normalizeQuestion(raw: any): Question | null {
     multiSelect,
     required,
     ...(isSecret ? { isSecret: true } : {}),
+    ...(choiceOnly ? { choiceOnly: true } : {}),
+    ...(defaultText ? { defaultText } : {}),
+    ...(placeholder ? { placeholder } : {}),
     ...(detail ? { detail } : {}),
     ...(intent ? { intent } : {}),
   };

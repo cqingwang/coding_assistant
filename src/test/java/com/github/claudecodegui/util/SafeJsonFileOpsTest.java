@@ -483,6 +483,106 @@ public class SafeJsonFileOpsTest {
         assertEquals("{\"v\":1}", Files.readString(file, StandardCharsets.UTF_8));
     }
 
+    @Test
+    public void unimplementedIjentLockFallsBackToAMarkerFile() throws Exception {
+        assertUnsupportedLockFallsBack(new kotlin.NotImplementedError("Not yet implemented"));
+    }
+
+    @Test
+    public void unsupportedProviderLockFallsBackToAMarkerFile() throws Exception {
+        assertUnsupportedLockFallsBack(new UnsupportedOperationException("Locking unsupported"));
+    }
+
+    private void assertUnsupportedLockFallsBack(Throwable failure) throws Exception {
+        Path target = tempDir.resolve("config.json");
+        Path lock = tempDir.resolve("config.json.lock");
+        Path marker = tempDir.resolve("config.json.lock.held");
+        Files.writeString(target, "{\"keep\":true}");
+        AtomicBoolean heldDuringAction = new AtomicBoolean();
+
+        SafeJsonFileOps.withLock(lock, 1_000, () -> {
+            heldDuringAction.set(Files.exists(marker));
+            Files.writeString(target, "{}");
+        }, unsupportedLock(failure));
+
+        assertTrue(heldDuringAction.get());
+        assertEquals("{}", Files.readString(target));
+        assertFalse(Files.exists(marker));
+    }
+
+    @Test
+    public void fallbackLockHeldByAnotherProcessBlocksTheAction() throws Exception {
+        Path lock = tempDir.resolve("config.json.lock");
+        Path marker = Files.writeString(tempDir.resolve("config.json.lock.held"), "other-process");
+        AtomicBoolean ran = new AtomicBoolean();
+        try {
+            SafeJsonFileOps.withLock(lock, 200, () -> ran.set(true),
+                    unsupportedLock(new kotlin.NotImplementedError("Not yet implemented")));
+            fail("A held fallback lock must time out");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("Timed out"));
+            assertTrue(expected.getMessage().contains(marker.toString()));
+        }
+        assertFalse(ran.get());
+        assertEquals("other-process", Files.readString(marker));
+    }
+
+    @Test
+    public void abandonedFallbackLockIsRecovered() throws Exception {
+        Path lock = tempDir.resolve("config.json.lock");
+        Path marker = Files.writeString(tempDir.resolve("config.json.lock.held"), "crashed-process");
+        Files.setLastModifiedTime(marker,
+                java.nio.file.attribute.FileTime.from(java.time.Instant.now().minusSeconds(3600)));
+        AtomicBoolean ran = new AtomicBoolean();
+
+        SafeJsonFileOps.withLock(lock, 1_000, () -> ran.set(true),
+                unsupportedLock(new kotlin.NotImplementedError("Not yet implemented")));
+
+        assertTrue(ran.get());
+        try (java.util.stream.Stream<Path> files = Files.list(tempDir)) {
+            assertEquals(java.util.List.of(lock), files.collect(java.util.stream.Collectors.toList()));
+        }
+    }
+
+    @Test
+    public void failedActionReleasesTheFallbackLock() throws Exception {
+        Path lock = tempDir.resolve("config.json.lock");
+        IOException failure = new IOException("action failed");
+        try {
+            SafeJsonFileOps.withLock(lock, 1_000, () -> {
+                throw failure;
+            }, unsupportedLock(new kotlin.NotImplementedError("Not yet implemented")));
+            fail("The action failure must propagate");
+        } catch (IOException expected) {
+            assertTrue(expected == failure);
+        }
+        assertFalse(Files.exists(tempDir.resolve("config.json.lock.held")));
+    }
+
+    private static SafeJsonFileOps.FileLockAttempt unsupportedLock(Throwable failure) {
+        return channel -> {
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            throw (RuntimeException) failure;
+        };
+    }
+
+    @Test
+    public void unrelatedErrorsFromLockProviderAreNotSwallowed() throws Exception {
+        Path lock = tempDir.resolve("broken.lock");
+        AssertionError failure = new AssertionError("unrelated provider bug");
+        try {
+            SafeJsonFileOps.withLock(lock, 1_000, () -> fail("Action must not run"), channel -> {
+                throw failure;
+            });
+            fail("Unrelated errors must propagate");
+        } catch (AssertionError expected) {
+            assertTrue(expected == failure);
+        }
+        SafeJsonFileOps.withLock(lock, 1_000, () -> { });
+    }
+
     /** withLock serialises concurrent read-modify-write cycles in-process. */
     @Test
     public void withLockSerialisesConcurrentWriters() throws Exception {

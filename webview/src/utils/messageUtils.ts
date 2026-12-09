@@ -751,9 +751,14 @@ export function mergeConsecutiveAssistantMessages(
 
     // For messages without __turnId (loaded from history), allow merging across
     // tool_use boundary so that tool-execution and final answer appear as one block.
-    // For streaming messages (with __turnId), keep tool_use separated from answer.
+    // Inter-turn follow-up steps sharing one __turnId behave identically to history
+    // rows so multi-step background turns stay in a single bubble instead of splitting
+    // every text/tool round with message dividers.
+    // For regular streaming messages (with __turnId), keep tool_use separated from answer.
     const bothLackTurnId = prevTurnId === undefined && nextTurnId === undefined;
-    if (!bothLackTurnId && previousSummary.hasToolUse !== nextSummary.hasToolUse) {
+    const sameInterTurnFollowUp =
+      previous.__interTurn === true && next.__interTurn === true && prevTurnId === nextTurnId;
+    if (!bothLackTurnId && !sameInterTurnFollowUp && previousSummary.hasToolUse !== nextSummary.hasToolUse) {
       return false;
     }
 
@@ -812,15 +817,17 @@ export function mergeConsecutiveAssistantMessages(
 
     const mergedContent = contentParts.join('\n');
     let turnId = first.__turnId;
-    if (typeof rawBase.codexTurnId === 'string') {
-      // Completion metadata lives on the last native item, while the first
-      // item's identity keeps the combined message stable as more items arrive.
-      for (const message of group) {
-        turnId = message.__turnId ?? turnId;
-        const raw = typeof message.raw === 'object' ? message.raw : null;
-        for (const field of ['turnUsage', 'turnCostUsd']) {
-          if (raw?.[field] !== undefined) nextRaw[field] = raw[field];
-        }
+    let durationMs = first.durationMs;
+    // Turn-end footer data (duration, usage, cost) lives on the turn's last row,
+    // both for native Codex items and for restored turns rebuilt by
+    // reconstructTurnMetadata, while the first row's identity keeps the
+    // combined message stable as more rows arrive.
+    for (const message of group) {
+      turnId = message.__turnId ?? turnId;
+      durationMs = message.durationMs ?? durationMs;
+      const raw = typeof message.raw === 'object' ? message.raw : null;
+      for (const field of ['turnUsage', 'turnCostUsd']) {
+        if (raw?.[field] !== undefined) nextRaw[field] = raw[field];
       }
     }
 
@@ -830,6 +837,7 @@ export function mergeConsecutiveAssistantMessages(
       raw: nextRaw,
       isStreaming: group.some(message => message.isStreaming),
       __turnId: turnId,
+      ...(durationMs != null ? { durationMs } : {}),
     };
   };
 

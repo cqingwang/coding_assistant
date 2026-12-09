@@ -135,6 +135,102 @@ describe('PlanUsageIndicator', () => {
     expect(tooltip.textContent).not.toContain('Invalid Date');
   });
 
+  it('titles a Grok reading and explains a dormant one without calling it a failure', async () => {
+    render(<PlanUsageIndicator status="ready" snapshot={{
+      present: true,
+      capacityPct: 42,
+      periodType: 'USAGE_PERIOD_TYPE_WEEKLY',
+      provider: 'grok',
+      stale: true,
+      dormant: true,
+    }} />);
+
+    fireEvent.mouseEnter(screen.getByRole('group'));
+    const tooltip = await screen.findByRole('tooltip');
+
+    expect(tooltip.textContent).toContain('Grok plan usage');
+    expect(tooltip.textContent).not.toContain('Claude');
+    expect(tooltip.textContent).toContain('refreshes the next time you use Grok');
+    expect(tooltip.textContent).not.toContain('refresh failed');
+  });
+
+  it('titles an Antigravity reading without borrowing the Claude label', async () => {
+    const fiveHourReset = '2026-10-13T07:30:00Z';
+    render(<PlanUsageIndicator status="ready" snapshot={{
+      present: true,
+      capacityPct: 58,
+      periodType: '5h',
+      provider: 'gemini',
+      resetAt: fiveHourReset,
+      windows: [
+        { id: 'gemini-5h', label: '5h', series: 'gemini', usedPct: 58, resetAt: fiveHourReset, periodType: '5h' },
+        { id: 'gemini-weekly', label: '7d', series: 'gemini', usedPct: 90, resetAt: '2026-10-20T07:30:00Z', periodType: 'weekly' },
+        { id: 'gemini-argon-wtu-weekly', label: 'Argon', usedPct: 20, resetAt: null, periodType: 'weekly' },
+      ],
+    }} />);
+
+    fireEvent.mouseEnter(screen.getByRole('group'));
+    const tooltip = await screen.findByRole('tooltip');
+
+    expect(tooltip.textContent).toContain('Antigravity plan usage');
+    expect(tooltip.textContent).not.toContain('Claude plan usage');
+    // Bucket slugs are display-hostile; both weekly pools must stay distinguishable.
+    expect(tooltip.textContent).toContain('Gemini · 5h · 58% used');
+    expect(tooltip.textContent).toContain('Gemini · 7d · 90% used');
+    // Argon is its own family caption, so it needs no series prefix.
+    expect(tooltip.textContent).toContain('Argon · 20% used');
+    expect(tooltip.textContent).not.toContain('gemini-argon-wtu-weekly');
+
+    const windowSwitch = screen.getByRole('button', { name: 'Click period label to switch window' });
+    fireEvent.click(windowSwitch);
+    expect(windowSwitch.textContent).toBe('7d');
+    fireEvent.click(windowSwitch);
+    expect(windowSwitch.textContent).toBe('Argon');
+    expect(screen.getByRole('tooltip').textContent?.split('\n').slice(1, 3)).toEqual(['Argon · 20% used', '']);
+  });
+
+  it('names the third-party family so its week is not read as a Gemini week', async () => {
+    render(<PlanUsageIndicator status="ready" snapshot={{
+      present: true,
+      capacityPct: 92,
+      periodType: 'weekly',
+      provider: 'gemini',
+      resetAt: '2026-10-20T07:30:00Z',
+      // Both families caption their pools `5h`/`7d`; only the family tells them apart.
+      windows: [
+        { id: '3p-5h', label: '5h', series: '3p', usedPct: 40, resetAt: null, periodType: '5h' },
+        { id: '3p-weekly', label: '7d', series: '3p', usedPct: 92, resetAt: '2026-10-20T07:30:00Z', periodType: 'weekly' },
+      ],
+    }} />);
+
+    fireEvent.mouseEnter(screen.getByRole('group'));
+    const tooltip = await screen.findByRole('tooltip');
+
+    expect(tooltip.textContent).toContain('Claude and GPT · 7d · 92% used');
+    expect(tooltip.textContent).toContain('Claude and GPT · 5h · 40% used');
+    expect(tooltip.textContent).not.toContain('Gemini');
+  });
+
+  it('keeps the percent sign out of the template in a non-English locale', async () => {
+    // The caller formats the share as `96%`, so a template that appends `%`
+    // renders `96%%` — the shape every locale has to share.
+    await i18n.changeLanguage('es');
+    render(<PlanUsageIndicator status="ready" snapshot={{
+      present: true,
+      capacityPct: 96,
+      periodType: '5h',
+      provider: 'gemini',
+      resetAt: '2026-10-13T07:30:00Z',
+      windows: [{ id: 'gemini-5h', label: '5h', series: 'gemini', usedPct: 96, resetAt: '2026-10-13T07:30:00Z', periodType: '5h' }],
+    }} />);
+
+    fireEvent.mouseEnter(screen.getByRole('group'));
+    const tooltip = await screen.findByRole('tooltip');
+
+    expect(tooltip.textContent).toContain('Gemini · 5h · 96% usado');
+    expect(tooltip.textContent).not.toContain('%%');
+  });
+
   it('applies pace color class from TP vs TT', () => {
     // end far future, start far past → TT high → TP low → green
     const far = new Date();
@@ -158,5 +254,97 @@ describe('PlanUsageIndicator', () => {
   it('returns null when idle', () => {
     const { container } = render(<PlanUsageIndicator status="idle" snapshot={null} />);
     expect(container.firstChild).toBeNull();
+  });
+
+  it('renders the balance amount instead of the bar for prepaid vendors', async () => {
+    const { container } = render(
+      <PlanUsageIndicator
+        status="ready"
+        snapshot={{
+          present: true,
+          source: 'deepseek',
+          balance: { remaining: 42.5, total: null, used: null, unit: 'CNY' },
+        }}
+      />,
+    );
+    expect(screen.getByText('Balance: ¥42.50')).toBeTruthy();
+    expect(container.querySelector('.plan-usage-bar')).toBeNull();
+    expect(container.querySelector('.plan-usage-balance')).toBeTruthy();
+
+    fireEvent.mouseEnter(screen.getByRole('group'));
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip.textContent).toContain('Balance: ¥42.50');
+  });
+
+  it('colors an exhausted balance red and shows totals in the rendered tooltip', async () => {
+    const { container } = render(
+      <PlanUsageIndicator
+        status="ready"
+        snapshot={{
+          present: true,
+          source: 'openrouter',
+          balance: { remaining: 0, total: 100, used: 100, unit: 'USD' },
+        }}
+      />,
+    );
+    expect(screen.getByText('Balance: $0.00')).toBeTruthy();
+    expect(container.querySelector('.plan-usage.pace-red')).toBeTruthy();
+
+    fireEvent.mouseEnter(screen.getByRole('group'));
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip.textContent).toContain('Balance: $0.00');
+    expect(tooltip.textContent).toContain('Total $100.00 · Used $100.00');
+  });
+
+  it('colors a sub-cent balance like the rounded amount it displays', () => {
+    // remaining $0.004 displays as "$0.00" — the color follows the displayed
+    // (rounded) amount, so it is red rather than neutral.
+    const { container } = render(
+      <PlanUsageIndicator
+        status="ready"
+        snapshot={{
+          present: true,
+          source: 'openrouter',
+          balance: { remaining: 0.004, total: 100, used: 99.996, unit: 'USD' },
+        }}
+      />,
+    );
+    expect(screen.getByText('Balance: $0.00')).toBeTruthy();
+    expect(container.querySelector('.plan-usage.pace-red')).toBeTruthy();
+  });
+
+  it('renders Moonshot international (api.moonshot.ai) balances in USD', async () => {
+    render(
+      <PlanUsageIndicator
+        status="ready"
+        snapshot={{
+          present: true,
+          source: 'moonshot',
+          balance: { remaining: 12.5, total: null, used: null, unit: 'USD' },
+        }}
+      />,
+    );
+    expect(screen.getByText('Balance: $12.50')).toBeTruthy();
+
+    fireEvent.mouseEnter(screen.getByRole('group'));
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip.textContent).toContain('Balance: $12.50');
+    expect(tooltip.textContent).not.toContain('¥');
+  });
+
+  it('prefers windows over balance when both are present', () => {
+    const { container } = render(
+      <PlanUsageIndicator
+        status="ready"
+        snapshot={{
+          present: true,
+          capacityPct: 30,
+          windows: [{ id: '5h', usedPct: 30 }],
+          balance: { remaining: 5, unit: 'CNY' },
+        }}
+      />,
+    );
+    expect(container.querySelector('.plan-usage-bar')).toBeTruthy();
+    expect(container.querySelector('.plan-usage-balance')).toBeNull();
   });
 });

@@ -3,10 +3,12 @@ package com.github.claudecodegui.handler.diff;
 import com.github.claudecodegui.bridge.NodeDetector;
 import com.github.claudecodegui.i18n.ClaudeCodeGuiBundle;
 import com.github.claudecodegui.handler.core.HandlerContext;
-import com.github.claudecodegui.util.ContentRebuildUtil;
 import com.github.claudecodegui.util.EditorFileUtils;
+import com.github.claudecodegui.util.FileChangeUndoPlan;
+import com.github.claudecodegui.util.LineSeparatorUtil;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.intellij.diff.DiffContentFactory;
 import com.intellij.diff.DiffManager;
@@ -23,6 +25,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Handles non-interactive diff display requests.
@@ -33,12 +37,10 @@ public class SimpleDiffDisplayHandler implements DiffActionHandler {
 
     private final HandlerContext context;
     private final Gson gson;
-    private final DiffFileOperations fileOperations;
 
-    public SimpleDiffDisplayHandler(HandlerContext context, Gson gson, DiffFileOperations fileOperations) {
+    public SimpleDiffDisplayHandler(HandlerContext context, Gson gson) {
         this.context = context;
         this.gson = gson;
-        this.fileOperations = fileOperations;
     }
 
     private static final String[] TYPES = {
@@ -77,11 +79,6 @@ public class SimpleDiffDisplayHandler implements DiffActionHandler {
             String oldContent = json.has("oldContent") ? json.get("oldContent").getAsString() : "";
             String newContent = json.has("newContent") ? json.get("newContent").getAsString() : "";
             String title = json.has("title") ? json.get("title").getAsString() : null;
-
-            if (!fileOperations.isPathWithinProject(filePath)) {
-                LOG.warn("Security: file path outside project directory: " + filePath);
-                return;
-            }
 
             LOG.info("Showing diff for file: " + filePath);
 
@@ -122,11 +119,6 @@ public class SimpleDiffDisplayHandler implements DiffActionHandler {
             JsonArray edits = json.has("edits") ? json.getAsJsonArray("edits") : new JsonArray();
             String currentContent = json.has("currentContent") ? json.get("currentContent").getAsString() : null;
 
-            if (!fileOperations.isPathWithinProject(filePath)) {
-                LOG.warn("Security: file path outside project directory: " + filePath);
-                return;
-            }
-
             LOG.info("Showing multi-edit diff for file: " + filePath + " with " + edits.size() + " edits");
 
             ApplicationManager.getApplication().invokeLater(() -> {
@@ -144,19 +136,18 @@ public class SimpleDiffDisplayHandler implements DiffActionHandler {
                     }
 
                     if (afterContent == null) {
-                        LOG.warn("Could not read file content: " + filePath);
-                        return;
+                        LOG.warn("Could not read file content, showing the edits alone: " + filePath);
                     }
 
-                    String beforeContent = ContentRebuildUtil.rebuildBeforeContent(afterContent, edits);
+                    DiffSides sides = multiEditDiffSides(filePath, afterContent, edits);
 
                     String fileName = new File(filePath).getName();
                     FileType fileType = FileTypeManager.getInstance().getFileTypeByFileName(fileName);
 
                     DiffContent leftContent = DiffContentFactory.getInstance()
-                            .create(context.getProject(), beforeContent, fileType);
+                            .create(context.getProject(), sides.before(), fileType);
                     DiffContent rightContent = DiffContentFactory.getInstance()
-                            .create(context.getProject(), afterContent, fileType);
+                            .create(context.getProject(), sides.after(), fileType);
 
                     String diffTitle = ClaudeCodeGuiBundle.message("diff.tabName", fileName, edits.size());
                     SimpleDiffRequest diffRequest = new SimpleDiffRequest(
@@ -178,6 +169,36 @@ public class SimpleDiffDisplayHandler implements DiffActionHandler {
         }
     }
 
+    /** Both sides of a combined diff. */
+    record DiffSides(String before, String after) {
+    }
+
+    /**
+     * Rebuilds the file before the batch, or shows only the edits when one has no known
+     * location: an empty, missing or repeated newString would put the "before" text in a
+     * guessed place.
+     */
+    static DiffSides multiEditDiffSides(String filePath, String currentContent, JsonArray edits) {
+        if (currentContent != null) {
+            String after = LineSeparatorUtil.normalizeToLF(currentContent);
+            try {
+                return new DiffSides(FileChangeUndoPlan.rebuild(filePath, after, edits).content(), after);
+            } catch (IllegalArgumentException e) {
+                LOG.info("Combined diff shows the edits alone for " + filePath + ": " + e.getMessage());
+            }
+        }
+        return new DiffSides(joinEdits(edits, "oldString"), joinEdits(edits, "newString"));
+    }
+
+    private static String joinEdits(JsonArray edits, String key) {
+        List<String> parts = new ArrayList<>();
+        for (JsonElement element : edits) {
+            JsonObject edit = element.getAsJsonObject();
+            parts.add(edit.has(key) && !edit.get(key).isJsonNull() ? edit.get(key).getAsString() : "");
+        }
+        return String.join("\n", parts);
+    }
+
     private void handleShowEditPreviewDiff(String content) {
         try {
             JsonObject json = gson.fromJson(content, JsonObject.class);
@@ -186,11 +207,6 @@ public class SimpleDiffDisplayHandler implements DiffActionHandler {
             String title = json.has("title") ? json.get("title").getAsString() : null;
 
             LOG.info("Showing edit preview diff for file: " + filePath + " with " + edits.size() + " edits");
-
-            if (!fileOperations.isPathWithinProject(filePath)) {
-                LOG.warn("Security: file path outside project directory: " + filePath);
-                return;
-            }
 
             ApplicationManager.getApplication().invokeLater(() -> {
                 try {
@@ -273,11 +289,6 @@ public class SimpleDiffDisplayHandler implements DiffActionHandler {
             String title = json.has("title") ? json.get("title").getAsString() : null;
 
             LOG.info("Showing edit full diff for file: " + filePath);
-
-            if (!fileOperations.isPathWithinProject(filePath)) {
-                LOG.warn("Security: file path outside project directory: " + filePath);
-                return;
-            }
 
             ApplicationManager.getApplication().invokeLater(() -> {
                 try {

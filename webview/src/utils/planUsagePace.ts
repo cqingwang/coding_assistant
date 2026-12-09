@@ -8,9 +8,27 @@ export type PaceColor = 'green' | 'yellow' | 'red' | 'neutral';
 /** One rate/billing window from a capacity payload windows[]. */
 export interface CapacityWindow {
   id: string;
+  /** Optional display caption for windows identified by a machine key. */
+  label?: string;
+  /**
+   * Model family this window bills, e.g. Antigravity's `gemini` and `3p` pools.
+   * Vendors that report one pool per family need it: a bare `7d` caption cannot
+   * tell a Gemini week from a Claude/GPT week.
+   */
+  series?: string;
   usedPct: number;
   resetAt?: string | null;
   periodType?: string | null;
+}
+
+export interface PlanUsageBalance {
+  /** Remaining money (vendor currency). */
+  remaining: number;
+  /** Denominator when the vendor reports one (OpenRouter credits). */
+  total?: number | null;
+  used?: number | null;
+  /** ISO-4217 code, "CNY" | "USD" | … */
+  unit: string;
 }
 
 export interface PlanUsageSnapshot {
@@ -25,6 +43,12 @@ export interface PlanUsageSnapshot {
   periodType?: string | null;
   /** All known windows (e.g. 5h/7d). */
   windows?: CapacityWindow[];
+  /**
+   * Prepaid-account balance (DeepSeek/Moonshot/OpenRouter/… balance vendors).
+   * Present only — balance vendors have no percentage denominator, so the
+   * indicator renders the amount instead of the bar.
+   */
+  balance?: PlanUsageBalance;
   /** Provider from capacity payload (claude | …). */
   provider?: string;
   source?: string;
@@ -33,6 +57,8 @@ export interface PlanUsageSnapshot {
   level?: string;
   /** True when the payload is a cached copy served after a failed refresh probe. */
   stale?: boolean;
+  /** True when nothing could be asked (Grok daemon not running); not a failure. */
+  dormant?: boolean;
 }
 
 export const PLAN_USAGE_WINDOW_STORAGE_KEY = 'ccgui.planUsage.windowId';
@@ -55,6 +81,11 @@ export function derivePeriodStart(
 ): Date | null {
   // Accept raw enums too, e.g. USAGE_PERIOD_TYPE_WEEKLY from xAI billing.
   const t = (periodType || '').toUpperCase();
+  const duration = /^(\d+)([HD])$/.exec(t);
+  if (duration) {
+    const hours = Number(duration[1]) * (duration[2] === 'D' ? 24 : 1);
+    return new Date(resetAt.getTime() - hours * 60 * 60 * 1000);
+  }
   if (t === '5H' || t === '5HR' || t.includes('5H')) {
     return new Date(resetAt.getTime() - 5 * 60 * 60 * 1000);
   }
@@ -230,6 +261,37 @@ function parseWindows(raw: unknown): CapacityWindow[] {
   return out;
 }
 
+/**
+ * Numeric coercion for payload fields: numbers and numeric strings pass, but
+ * null/blank/other shapes are rejected — Number() would coerce them to 0,
+ * turning a missing amount into an "exhausted" ¥0.00.
+ */
+function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/** Parse a balance object ({@code remaining}, optional total/used, unit). */
+function parseBalance(raw: unknown): PlanUsageBalance | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const b = raw as Record<string, unknown>;
+  const remaining = toFiniteNumber(b.remaining);
+  if (remaining === null) return null;
+  const unit = typeof b.unit === 'string' && b.unit.trim() ? b.unit.trim() : 'CNY';
+  return {
+    remaining,
+    total: toFiniteNumber(b.total),
+    used: toFiniteNumber(b.used),
+    unit,
+  };
+}
+
 /** Normalize a capacity JSON payload (snake_case or camelCase) into a snapshot. */
 export function parseCapacityPayload(data: unknown): PlanUsageSnapshot {
   if (!data || typeof data !== 'object') {
@@ -244,9 +306,11 @@ export function parseCapacityPayload(data: unknown): PlanUsageSnapshot {
     };
   }
   const windows = parseWindows(o.windows);
+  const balance = parseBalance(o.balance);
   const pctRaw = o.capacity_pct ?? o.used_pct ?? o.capacityPct;
   const pct = typeof pctRaw === 'number' ? pctRaw : Number(pctRaw);
-  if (!Number.isFinite(pct) && windows.length === 0) {
+  // Balance-only payloads (prepaid vendors) carry no percentage denominator.
+  if (!Number.isFinite(pct) && windows.length === 0 && !balance) {
     return {
       present: false,
       message: 'capacity missing capacity_pct',
@@ -263,52 +327,78 @@ export function parseCapacityPayload(data: unknown): PlanUsageSnapshot {
     periodType: typeof o.period_type === 'string' ? o.period_type : typeof o.periodType === 'string' ? o.periodType : null,
     periodStart: typeof o.period_start === 'string' ? o.period_start : null,
     windows: windows.length > 0 ? windows : undefined,
+    balance: balance ?? undefined,
     provider: typeof o.provider === 'string' ? o.provider : undefined,
     source: typeof o.source === 'string' ? o.source : 'gateway',
     level: typeof o.level === 'string' ? o.level : undefined,
     stale: o.stale === true ? true : undefined,
+    dormant: o.dormant === true ? true : undefined,
   };
+}
+
+/** Currency signs for units that have one; other units spell out their code. */
+const CURRENCY_SIGNS: Record<string, string> = { USD: '$', CNY: '¥' };
+
+/**
+ * Compact amount label for the balance indicator: "¥42.50" / "$12.34".
+ * Sign and digits both come from the value rounded to cents, so a residual
+ * −0.001 renders as "¥0.00", not "−¥0.00". Units without a known sign are
+ * spelled out ("EUR 12.34") instead of borrowing the CNY sign.
+ */
+export function formatBalance(amount: number, unit?: string | null): string {
+  if (!Number.isFinite(amount)) return '—';
+  const u = (unit || 'CNY').toUpperCase();
+  const prefix = CURRENCY_SIGNS[u] ?? `${u} `;
+  const cents = Math.round(amount * 100) / 100;
+  const abs = Math.abs(cents).toFixed(2);
+  return cents < 0 ? `-${prefix}${abs}` : `${prefix}${abs}`;
+}
+
+export interface PlanUsageDisplay {
+  windowId: string | null;
+  label?: string;
+  capacityPct: number;
+  resetAt: string | null | undefined;
+  periodType: string | null | undefined;
 }
 
 /** Prefer stored window id if present; else binding top-level; else first window. */
 export function resolveDisplayWindow(
   snapshot: PlanUsageSnapshot,
   preferredWindowId?: string | null,
-): {
-  windowId: string | null;
-  capacityPct: number;
-  resetAt: string | null | undefined;
-  periodType: string | null | undefined;
-} {
+): PlanUsageDisplay {
   const windows = snapshot.windows ?? [];
+  const capacityPct = snapshot.capacityPct;
+  const binding = typeof capacityPct === 'number'
+    ? windows.find(
+        (w) =>
+          Math.abs(w.usedPct - capacityPct) < 0.05
+          && (w.resetAt === snapshot.resetAt || !snapshot.resetAt),
+      )
+      ?? (snapshot.periodType
+        ? windows.find((w) =>
+          (w.periodType || w.id).toLowerCase().includes(String(snapshot.periodType).toLowerCase())
+          || String(snapshot.periodType).toLowerCase().includes((w.periodType || w.id).toLowerCase()),
+        )
+        : undefined)
+    : undefined;
   const preferred = (preferredWindowId || '').trim();
   const hit = preferred ? windows.find((w) => w.id === preferred) : undefined;
   if (hit) {
     return {
       windowId: hit.id,
+      label: hit.label,
       capacityPct: hit.usedPct,
-      resetAt: hit.resetAt ?? snapshot.resetAt,
+      // The top-level reset applies only to the binding window.
+      resetAt: hit.resetAt ?? (hit === binding ? snapshot.resetAt : null),
       periodType: hit.periodType ?? hit.id,
     };
   }
-  // No preferred match: keep binding top-level fields when present
-  if (typeof snapshot.capacityPct === 'number') {
-    const bindingId =
-      windows.find(
-        (w) =>
-          Math.abs(w.usedPct - snapshot.capacityPct!) < 0.05
-          && (w.resetAt === snapshot.resetAt || !snapshot.resetAt),
-      )?.id
-      ?? (snapshot.periodType
-        ? windows.find((w) =>
-          (w.periodType || w.id).toLowerCase().includes(String(snapshot.periodType).toLowerCase())
-          || String(snapshot.periodType).toLowerCase().includes((w.periodType || w.id).toLowerCase()),
-        )?.id
-        : null)
-      ?? null;
+  if (typeof capacityPct === 'number') {
     return {
-      windowId: bindingId,
-      capacityPct: snapshot.capacityPct,
+      windowId: binding?.id ?? null,
+      label: binding?.label,
+      capacityPct,
       resetAt: snapshot.resetAt,
       periodType: snapshot.periodType,
     };
@@ -316,11 +406,14 @@ export function resolveDisplayWindow(
   if (windows[0]) {
     return {
       windowId: windows[0].id,
+      label: windows[0].label,
       capacityPct: windows[0].usedPct,
       resetAt: windows[0].resetAt,
       periodType: windows[0].periodType ?? windows[0].id,
     };
   }
+  // Balance-only snapshots have no pct/windows; the numeric 0 keeps the
+  // indicator's `present` gate true so its balance branch can render.
   return { windowId: null, capacityPct: 0, resetAt: null, periodType: null };
 }
 
@@ -328,6 +421,7 @@ export function resolveDisplayWindow(
 export function windowShortLabel(idOrType?: string | null): string {
   const t = (idOrType || '').toLowerCase();
   if (!t) return '·';
+  if (/^\d+[hd]$/.test(t)) return t;
   if (t === '5h' || t.includes('5h')) return '5h';
   if (t === '7d' || t === '7day' || t.includes('7d')) return '7d';
   if (t.includes('week')) return '7d';
@@ -335,18 +429,18 @@ export function windowShortLabel(idOrType?: string | null): string {
   return t.length > 4 ? t.slice(0, 4) : t;
 }
 
-export function readStoredWindowId(): string | null {
+export function readStoredWindowId(key = PLAN_USAGE_WINDOW_STORAGE_KEY): string | null {
   try {
-    const v = localStorage.getItem(PLAN_USAGE_WINDOW_STORAGE_KEY);
+    const v = localStorage.getItem(key);
     return v && v.trim() ? v.trim() : null;
   } catch {
     return null;
   }
 }
 
-export function writeStoredWindowId(id: string): void {
+export function writeStoredWindowId(id: string, key = PLAN_USAGE_WINDOW_STORAGE_KEY): void {
   try {
-    localStorage.setItem(PLAN_USAGE_WINDOW_STORAGE_KEY, id);
+    localStorage.setItem(key, id);
   } catch {
     // ignore quota / private mode
   }
